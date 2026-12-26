@@ -28,7 +28,7 @@ import { VRButton } from 'three/addons/webxr/VRButton.js';
 // client-side only: keeps casual visitors out, does not protect the code (it's public in the repo).
 // set PASS_HASH: run this in the devtools console, paste the output here:
 // [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('yourpass')))].map(b=>b.toString(16).padStart(2,'0')).join('')
-const PASS_HASH = 'PUT_YOUR_SHA256_HERE';
+const PASS_HASH = ''6bbda7892ad344e06c31e64564a69a9a23dcfab4e080597c455a2953c0f3feef'';
 
 async function sha256hex(s) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));

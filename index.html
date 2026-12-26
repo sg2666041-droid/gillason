@@ -1,0 +1,202 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>abandoned base</title>
+<style>html,body{margin:0;background:#000;overflow:hidden}</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+const GRAVITY = 9.8, BODY_R = 0.35, HAND_REACH = 0.12, MAX_SPEED = 14;
+const SPAWN = new THREE.Vector3(0, 0, -14);
+
+// ---------- renderer / rig ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x030405);
+scene.fog = new THREE.Fog(0x030405, 3, 28);
+
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 100);
+camera.position.y = 1.6; // desktop fallback, headset overrides in vr
+
+const rig = new THREE.Group(); // the body. camera + controllers ride on it
+rig.add(camera);
+rig.position.copy(SPAWN);
+scene.add(rig);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+scene.add(new THREE.HemisphereLight(0x8899bb, 0x111111, 0.35));
+const lamp = new THREE.PointLight(0xffb070, 60, 18, 2);
+lamp.position.set(0, 3.5, -6);
+scene.add(lamp);
+
+// ---------- level ----------
+const solids = [];
+const mat = (c) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.95 });
+function block(x, y, z, w, h, d, c = 0x2b2f36) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(c));
+  m.position.set(x, y + h / 2, z);
+  scene.add(m);
+  solids.push(new THREE.Box3().setFromObject(m));
+}
+
+const floorM = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), mat(0x17191d));
+floorM.rotation.x = -Math.PI / 2;
+scene.add(floorM);
+solids.push(new THREE.Box3(new THREE.Vector3(-20, -1, -20), new THREE.Vector3(20, 0, 20)));
+
+// outer walls
+block(-20.5, 0, 0, 1, 6, 42);
+block(20.5, 0, 0, 1, 6, 42);
+block(0, 0, -20.5, 42, 6, 1);
+block(0, 0, 20.5, 42, 6, 1);
+// interior
+block(-6, 0, -6, 1, 4, 12);            // partition
+block(4, 0, -2, 1, 4, 12);             // partition
+block(-1, 0, 6, 12, 3, 1);             // low wall to climb
+block(9, 0, -12, 6, 2, 6, 0x3d2c1c);   // crate stack
+block(9, 2, -12, 4, 2, 4, 0x3d2c1c);
+block(-12, 0, -8, 3, 6, 3, 0x2a3a2e);  // pillar
+for (let i = 0; i < 8; i++) block(-14 + i * 2.2, 0, 10, 1.2, 1.2, 1.2, 0x3d2c1c);
+
+// ---------- hands ----------
+const scratch = new THREE.Vector3(), hp = new THREE.Vector3();
+function touching(p) {
+  return solids.some((b) => b.clampPoint(p, scratch).distanceTo(p) < HAND_REACH);
+}
+
+const hands = [0, 1].map((i) => {
+  const h = { c: renderer.xr.getController(i), held: false, anchor: new THREE.Vector3() };
+  h.c.add(new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 12), mat(0x4a3525))); // ape hand
+  rig.add(h.c);
+  h.c.addEventListener('squeezestart', () => {
+    h.c.getWorldPosition(hp);
+    if (touching(hp)) { h.held = true; h.anchor.copy(hp); }
+  });
+  h.c.addEventListener('squeezeend', () => { h.held = false; });
+  return h;
+});
+
+// ---------- physics ----------
+const v = new THREE.Vector3();       // body velocity
+const center = new THREE.Vector3();
+const n = new THREE.Vector3();
+
+function step(dt) {
+  const held = hands.filter((h) => h.held);
+
+  if (held.length) {
+    // anchored hands: shift the body so each held hand stays on its anchor
+    const move = new THREE.Vector3();
+    for (const h of held) {
+      h.c.getWorldPosition(hp);
+      move.add(scratch.subVectors(h.anchor, hp));
+    }
+    move.divideScalar(held.length);
+    rig.position.add(move);
+    v.copy(move).divideScalar(dt); // this becomes the fling on release
+  } else {
+    v.y -= GRAVITY * dt;
+    rig.position.addScaledVector(v, dt);
+  }
+
+  // body is a sphere at feet + BODY_R, pushed out of every solid
+  center.copy(rig.position);
+  center.y += BODY_R;
+  let grounded = false;
+  for (const b of solids) {
+    const cp = b.clampPoint(center, scratch);
+    n.subVectors(center, cp);
+    const d = n.length();
+    if (d >= BODY_R || d < 1e-5) continue;
+    n.divideScalar(d);
+    center.addScaledVector(n, BODY_R - d);
+    if (n.y > 0.7) { grounded = true; if (v.y < 0) v.y = 0; }
+    const vn = v.dot(n);
+    if (vn < 0) v.addScaledVector(n, -vn);
+  }
+  rig.position.set(center.x, center.y - BODY_R, center.z);
+
+  if (grounded && !held.length) {
+    const k = Math.exp(-6 * dt);
+    v.x *= k;
+    v.z *= k;
+  }
+  if (v.length() > MAX_SPEED) v.setLength(MAX_SPEED);
+}
+
+// ---------- stalker ----------
+const stalker = new THREE.Mesh(
+  new THREE.CapsuleGeometry(0.35, 1.3, 4, 10),
+  new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 1 })
+);
+stalker.position.set(10, 1, 14);
+scene.add(stalker);
+for (const x of [-0.12, 0.12]) {
+  const eye = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 8), new THREE.MeshBasicMaterial({ color: 0xff2a00 }));
+  eye.position.set(x, 0.6, 0.36);
+  stalker.add(eye);
+}
+
+const camPos = new THREE.Vector3(), fwd = new THREE.Vector3();
+const toS = new THREE.Vector3(), toP = new THREE.Vector3();
+let last = 0, elapsed = 0, flash = 0;
+
+function caught() {
+  hands.forEach((h) => (h.held = false));
+  rig.position.copy(SPAWN);
+  v.set(0, 0, 0);
+  stalker.position.set(-14, 1, 14);
+  flash = 1;
+}
+
+function updateStalker(dt) {
+  camera.getWorldPosition(camPos);
+  camera.getWorldDirection(fwd);
+  toS.subVectors(stalker.position, camPos).normalize();
+  const seen = fwd.dot(toS) > 0.35; // ~70 degree cone in front of you
+  toP.subVectors(camPos, stalker.position).setY(0);
+  const dist = toP.length();
+  if (dist > 35 || dist < 0.01) return;
+  if (!seen) {
+    const speed = Math.min(1.5 + elapsed / 60, 5);
+    stalker.position.addScaledVector(toP.normalize(), speed * dt);
+  }
+  stalker.lookAt(camPos.x, stalker.position.y, camPos.z);
+  if (dist < 1.1) caught();
+}
+
+// ---------- loop ----------
+renderer.setAnimationLoop((t) => {
+  const dt = Math.min((t - last) / 1000, 0.05);
+  last = t;
+  elapsed += dt;
+  lamp.intensity = Math.random() < 0.02 ? 4 : 60 + Math.sin(elapsed * 9) * 4;
+  step(dt);
+  updateStalker(dt);
+  flash = Math.max(0, flash - dt);
+  scene.background.setRGB(0.012 + flash * 0.5, 0.014, 0.016);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

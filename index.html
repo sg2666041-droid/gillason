@@ -3,7 +3,14 @@
 <head>
 <meta charset="utf-8">
 <title>abandoned base</title>
-<style>html,body{margin:0;background:#000;overflow:hidden}</style>
+<style>
+html,body{margin:0;background:#000;overflow:hidden;font:14px monospace;color:#aaa}
+#gate{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:#000;z-index:10}
+#gate input{background:#111;color:#ccc;border:1px solid #444;padding:8px;font:inherit;width:240px}
+#gate button{background:#1a1a1a;color:#ccc;border:1px solid #555;padding:8px 16px;font:inherit;cursor:pointer}
+#gate .err{color:#a33;min-height:1em}
+#hint{position:fixed;top:14px;left:0;right:0;text-align:center;opacity:.5;pointer-events:none}
+</style>
 <script type="importmap">
 { "imports": {
     "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
@@ -12,9 +19,37 @@
 </script>
 </head>
 <body>
+<div id="hint">WASD move · space jump · click to lock mouse · left/right click grab · release to push off</div>
 <script type="module">
 import * as THREE from 'three';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- passphrase gate ----------
+// client-side only: keeps casual visitors out, does not protect the code (it's public in the repo).
+// set PASS_HASH: run this in the devtools console, paste the output here:
+// [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('yourpass')))].map(b=>b.toString(16).padStart(2,'0')).join('')
+const PASS_HASH = 'PUT_YOUR_SHA256_HERE';
+
+async function sha256hex(s) {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+await new Promise((ok) => {
+  const gate = document.createElement('div');
+  gate.id = 'gate';
+  gate.innerHTML = '<input type="password" placeholder="passphrase"><button>enter</button><div class="err"></div>';
+  document.body.appendChild(gate);
+  const inp = gate.querySelector('input');
+  const err = gate.querySelector('.err');
+  const go = async () => {
+    if ((await sha256hex(inp.value)) === PASS_HASH) { gate.remove(); ok(); }
+    else { err.textContent = 'nope'; inp.value = ''; }
+  };
+  gate.querySelector('button').onclick = go;
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  inp.focus();
+});
 
 const GRAVITY = 9.8, BODY_R = 0.35, HAND_REACH = 0.12, MAX_SPEED = 14;
 const SPAWN = new THREE.Vector3(0, 0, -14);
@@ -25,9 +60,9 @@ scene.background = new THREE.Color(0x030405);
 scene.fog = new THREE.Fog(0x030405, 3, 28);
 
 const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 100);
-camera.position.y = 1.6; // desktop fallback, headset overrides in vr
+camera.position.y = 1.6; // pc eye height. the headset overrides this in vr
 
-const rig = new THREE.Group(); // the body. camera + controllers ride on it
+const rig = new THREE.Group(); // the body. camera + vr controllers ride on it
 rig.add(camera);
 rig.position.copy(SPAWN);
 scene.add(rig);
@@ -43,6 +78,7 @@ addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
+const hint = document.getElementById('hint');
 
 scene.add(new THREE.HemisphereLight(0x8899bb, 0x111111, 0.35));
 const lamp = new THREE.PointLight(0xffb070, 60, 18, 2);
@@ -84,31 +120,85 @@ function touching(p) {
   return solids.some((b) => b.clampPoint(p, scratch).distanceTo(p) < HAND_REACH);
 }
 
+const handMat = mat(0x4a3525);
 const hands = [0, 1].map((i) => {
-  const h = { c: renderer.xr.getController(i), held: false, anchor: new THREE.Vector3() };
-  h.c.add(new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 12), mat(0x4a3525))); // ape hand
-  rig.add(h.c);
-  h.c.addEventListener('squeezestart', () => {
-    h.c.getWorldPosition(hp);
-    if (touching(hp)) { h.held = true; h.anchor.copy(hp); }
-  });
-  h.c.addEventListener('squeezeend', () => { h.held = false; });
+  const h = { held: false, anchor: new THREE.Vector3() };
+  // vr: real controllers, ride on the rig
+  h.vr = renderer.xr.getController(i);
+  h.vr.add(new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 12), handMat));
+  rig.add(h.vr);
+  // pc: fixed spots in front of the camera, left and right
+  h.pc = new THREE.Object3D();
+  h.pc.position.set(i ? 0.28 : -0.28, -0.32, -0.55);
+  h.pc.add(new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 12), handMat));
+  camera.add(h.pc);
+  h.vr.addEventListener('squeezestart', () => grab(h));
+  h.vr.addEventListener('squeezeend', () => release(h));
   return h;
+});
+
+const active = (h) => (renderer.xr.isPresenting ? h.vr : h.pc);
+function grab(h) {
+  active(h).getWorldPosition(hp);
+  if (touching(hp)) { h.held = true; h.anchor.copy(hp); }
+}
+function release(h) { h.held = false; }
+
+// ---------- pc input ----------
+const keys = {};
+addEventListener('keydown', (e) => { keys[e.code] = true; });
+addEventListener('keyup', (e) => { keys[e.code] = false; });
+addEventListener('contextmenu', (e) => e.preventDefault());
+renderer.domElement.addEventListener('click', () => {
+  if (!renderer.xr.isPresenting) renderer.domElement.requestPointerLock();
+});
+
+let yaw = 0, pitch = 0;
+addEventListener('mousemove', (e) => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  yaw -= e.movementX * 0.002;
+  pitch = Math.max(-1.4, Math.min(1.4, pitch - e.movementY * 0.002));
+  rig.rotation.y = yaw;
+  camera.rotation.x = pitch;
+});
+addEventListener('mousedown', (e) => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  if (e.button === 0) grab(hands[0]);
+  if (e.button === 2) grab(hands[1]);
+});
+addEventListener('mouseup', (e) => {
+  if (e.button === 0) release(hands[0]);
+  if (e.button === 2) release(hands[1]);
 });
 
 // ---------- physics ----------
 const v = new THREE.Vector3();       // body velocity
 const center = new THREE.Vector3();
 const n = new THREE.Vector3();
+let onGround = false;
 
 function step(dt) {
   const held = hands.filter((h) => h.held);
+  const desk = !renderer.xr.isPresenting;
+
+  // pc walking: keys set horizontal speed while standing on something
+  if (desk && onGround && !held.length) {
+    const mx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+    const fa = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+    let dx = mx * Math.cos(yaw) - fa * Math.sin(yaw);
+    let dz = -mx * Math.sin(yaw) - fa * Math.cos(yaw);
+    const len = Math.hypot(dx, dz);
+    if (len > 0) { dx /= len; dz /= len; }
+    v.x = dx * 4;
+    v.z = dz * 4;
+    if (keys.Space) v.y = 4.5;
+  }
 
   if (held.length) {
     // anchored hands: shift the body so each held hand stays on its anchor
     const move = new THREE.Vector3();
     for (const h of held) {
-      h.c.getWorldPosition(hp);
+      active(h).getWorldPosition(hp);
       move.add(scratch.subVectors(h.anchor, hp));
     }
     move.divideScalar(held.length);
@@ -135,8 +225,10 @@ function step(dt) {
     if (vn < 0) v.addScaledVector(n, -vn);
   }
   rig.position.set(center.x, center.y - BODY_R, center.z);
+  onGround = grounded;
 
-  if (grounded && !held.length) {
+  // vr friction. pc movement sets velocity directly each frame instead
+  if (grounded && !held.length && !desk) {
     const k = Math.exp(-6 * dt);
     v.x *= k;
     v.z *= k;
@@ -162,7 +254,7 @@ const toS = new THREE.Vector3(), toP = new THREE.Vector3();
 let last = 0, elapsed = 0, flash = 0;
 
 function caught() {
-  hands.forEach((h) => (h.held = false));
+  hands.forEach((h) => release(h));
   rig.position.copy(SPAWN);
   v.set(0, 0, 0);
   stalker.position.set(-14, 1, 14);
@@ -191,6 +283,11 @@ renderer.setAnimationLoop((t) => {
   last = t;
   elapsed += dt;
   lamp.intensity = Math.random() < 0.02 ? 4 : 60 + Math.sin(elapsed * 9) * 4;
+  hands.forEach((h) => {
+    h.pc.visible = !renderer.xr.isPresenting;
+    h.vr.visible = renderer.xr.isPresenting;
+  });
+  hint.style.display = renderer.xr.isPresenting ? 'none' : 'block';
   step(dt);
   updateStalker(dt);
   flash = Math.max(0, flash - dt);
